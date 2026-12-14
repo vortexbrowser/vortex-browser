@@ -253,6 +253,60 @@ function renderPasswordsList(passwords) {
   container.innerHTML = html;
 }
 
+function escapeSettingsHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, m => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[m]);
+}
+
+function showSettingsToast(message, isError = false) {
+  let toast = document.getElementById('vortexSettingsToast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'vortexSettingsToast';
+    toast.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:99999;padding:12px 18px;border-radius:10px;background:#1e293b;color:#f8fafc;border:1px solid #38bdf8;font-size:13px;font-weight:500;box-shadow:0 10px 28px rgba(0,0,0,0.45);transition:opacity 0.2s;';
+    document.body.appendChild(toast);
+  }
+  toast.style.borderColor = isError ? '#ef4444' : '#38bdf8';
+  toast.textContent = message;
+  toast.style.opacity = '1';
+  clearTimeout(toast.__timer);
+  toast.__timer = setTimeout(() => { toast.style.opacity = '0'; }, 3500);
+}
+
+// Modal HTML não-bloqueante (evita o bug de confirm() nativo do Electron travar teclado no Windows)
+function showSettingsConfirm(message) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:100000;background:rgba(2,6,23,0.72);display:flex;align-items:center;justify-content:center;';
+    const box = document.createElement('div');
+    box.style.cssText = 'background:#0f172a;border:1px solid rgba(148,163,184,0.28);border-radius:12px;padding:20px;max-width:420px;width:90%;color:#f8fafc;box-shadow:0 20px 50px rgba(0,0,0,0.6);';
+    const msgEl = document.createElement('div');
+    msgEl.style.cssText = 'font-size:14px;line-height:1.5;margin-bottom:18px;';
+    msgEl.textContent = message;
+    const actions = document.createElement('div');
+    actions.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;';
+    const btnCancel = document.createElement('button');
+    btnCancel.type = 'button';
+    btnCancel.textContent = 'Cancelar';
+    btnCancel.style.cssText = 'padding:8px 14px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:transparent;color:#cbd5e1;cursor:pointer;font-size:13px;';
+    const btnOk = document.createElement('button');
+    btnOk.type = 'button';
+    btnOk.textContent = 'Confirmar';
+    btnOk.style.cssText = 'padding:8px 14px;border-radius:8px;border:none;background:#38bdf8;color:#0f172a;font-weight:600;cursor:pointer;font-size:13px;';
+    const finish = (val) => { overlay.remove(); resolve(val); };
+    btnCancel.addEventListener('click', () => finish(false));
+    btnOk.addEventListener('click', () => finish(true));
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) finish(false); });
+    actions.appendChild(btnCancel);
+    actions.appendChild(btnOk);
+    box.appendChild(msgEl);
+    box.appendChild(actions);
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+  });
+}
+
 window.togglePasswordVisibility = function(id) {
   const input = document.getElementById('pwd-field-' + id);
   if (input) {
@@ -262,11 +316,11 @@ window.togglePasswordVisibility = function(id) {
 
 window.copyPassword = function(pwd) {
   navigator.clipboard.writeText(pwd);
-  alert('Senha copiada para a área de transferência!');
+  showSettingsToast('Senha copiada para a área de transferência!');
 };
 
 window.deleteSavedPassword = async function(id) {
-  if (!confirm('Deseja realmente remover esta senha salva?')) return;
+  if (!(await showSettingsConfirm('Deseja realmente remover esta senha salva?'))) return;
   if (window.vortexAPI && window.vortexAPI.deletePassword) {
     const res = await window.vortexAPI.deletePassword(id);
     if (res && res.passwords) renderPasswordsList(res.passwords);
@@ -299,7 +353,7 @@ function renderSyncProfile(profile) {
   if (statusDesc) {
     if (profile.email) {
       const syncDate = profile.lastSync ? new Date(profile.lastSync).toLocaleString('pt-BR') : 'Ativo';
-      statusDesc.innerHTML = `<span style="color:var(--accent-emerald); font-weight:600;">✓ Sincronizado com ${profile.email}</span> (Última sync: ${syncDate})`;
+      statusDesc.innerHTML = `<span style="color:var(--accent-emerald); font-weight:600;">✓ Sincronizado com ${escapeSettingsHtml(profile.email)}</span> (Última sync: ${escapeSettingsHtml(syncDate)})`;
     } else {
       statusDesc.innerText = 'Nenhuma conta vinculada. Digite seu e-mail para sincronizar.';
     }
@@ -310,7 +364,7 @@ document.getElementById('btnSaveSyncProfile')?.addEventListener('click', async (
   const email = document.getElementById('syncEmailInput')?.value.trim();
   const name = document.getElementById('syncNameInput')?.value.trim();
   if (!email) {
-    alert('Por favor, informe um e-mail válido para a sincronização.');
+    showSettingsToast('Por favor, informe um e-mail válido para a sincronização.', true);
     return;
   }
   const payload = { email, name, syncEnabled: true };
@@ -318,7 +372,7 @@ document.getElementById('btnSaveSyncProfile')?.addEventListener('click', async (
     const res = await window.vortexAPI.saveUserProfile(payload);
     if (res && res.profile) {
       renderSyncProfile(res.profile);
-      alert('Perfil conectado e sincronizado com sucesso com ' + email);
+      showSettingsToast('Perfil conectado e sincronizado com sucesso com ' + email);
     }
   } else {
     window.parent.postMessage({ type: 'save-sync-profile-request', profile: payload }, '*');
@@ -356,11 +410,11 @@ document.getElementById('importVaultFileInput')?.addEventListener('change', asyn
     if (window.vortexAPI && window.vortexAPI.importVault) {
       const res = await window.vortexAPI.importVault(content);
       if (res && res.success) {
-        alert(`Backup importado com sucesso! ${res.count} senhas sincronizadas.`);
+        showSettingsToast(`Backup importado com sucesso! ${res.count} senhas sincronizadas.`);
         loadPasswordsSection();
         loadSyncProfileSection();
       } else {
-        alert('Erro ao importar backup. Verifique se o arquivo JSON é válido.');
+        showSettingsToast('Erro ao importar backup. Verifique se o arquivo JSON é válido.', true);
       }
     } else {
       window.parent.postMessage({ type: 'import-vault-request', data: content }, '*');
@@ -480,17 +534,21 @@ function renderDownloadsList(list) {
 
     const dateStr = item.completedTime ? new Date(item.completedTime).toLocaleString('pt-BR') : (item.startTime ? new Date(item.startTime).toLocaleTimeString('pt-BR') : '');
 
+    const safeFileName = escapeSettingsHtml(item.fileName);
+    const safeSavePath = escapeSettingsHtml(item.savePath || '');
+    const safeId = escapeSettingsHtml(item.id || '');
+
     html += `
-      <div class="download-item-card" id="card-${item.id}">
+      <div class="download-item-card" id="card-${safeId}">
         <div class="download-item-left">
           <div class="download-item-icon">${getFileIcon(item.fileName)}</div>
           <div class="download-item-info">
-            <div class="download-item-title" title="${item.fileName}">${item.fileName}</div>
+            <div class="download-item-title" title="${safeFileName}">${safeFileName}</div>
             <div class="download-item-meta">
               <span class="download-badge-status ${statusClass}">${statusText}</span>
               <span>•</span>
               <span>${sizeInfo}</span>
-              ${dateStr ? `<span>•</span><span>${dateStr}</span>` : ''}
+              ${dateStr ? `<span>•</span><span>${escapeSettingsHtml(dateStr)}</span>` : ''}
             </div>
             ${isProgressing ? `
               <div class="download-progress-track">
@@ -502,10 +560,10 @@ function renderDownloadsList(list) {
 
         <div class="download-item-actions">
           ${isCompleted && item.savePath ? `
-            <button class="btn-setting-action" onclick="openDownloadedFile('${item.savePath.replace(/\\/g, '\\\\')}')" title="Abrir arquivo">
+            <button class="btn-setting-action btn-dl-open" data-save-path="${safeSavePath}" title="Abrir arquivo">
               Abrir
             </button>
-            <button class="btn-setting-action" onclick="showDownloadedInFolder('${item.savePath.replace(/\\/g, '\\\\')}')" title="Mostrar na pasta">
+            <button class="btn-setting-action btn-dl-folder" data-save-path="${safeSavePath}" title="Mostrar na pasta">
               Mostrar na pasta
             </button>
           ` : ''}
@@ -518,6 +576,12 @@ function renderDownloadsList(list) {
   });
 
   container.innerHTML = html;
+  container.querySelectorAll('.btn-dl-open').forEach(btn => {
+    btn.addEventListener('click', () => openDownloadedFile(btn.getAttribute('data-save-path')));
+  });
+  container.querySelectorAll('.btn-dl-folder').forEach(btn => {
+    btn.addEventListener('click', () => showDownloadedInFolder(btn.getAttribute('data-save-path')));
+  });
 }
 
 window.openDownloadedFile = function(savePath) {
@@ -537,8 +601,8 @@ document.getElementById('btnOpenDownloadsFolder')?.addEventListener('click', () 
   window.parent.postMessage({ type: 'open-downloads-folder' }, '*');
 });
 
-document.getElementById('btnClearDownloadsHistory')?.addEventListener('click', () => {
-  if (confirm('Deseja limpar todo o histórico de downloads? (Os arquivos no disco não serão apagados)')) {
+document.getElementById('btnClearDownloadsHistory')?.addEventListener('click', async () => {
+  if (await showSettingsConfirm('Deseja limpar todo o histórico de downloads? (Os arquivos no disco não serão apagados)')) {
     window.parent.postMessage({ type: 'clear-downloads-history-request' }, '*');
     renderDownloadsList([]);
   }
@@ -824,7 +888,7 @@ window.toggleDomainCookies = function(safeDomainId) {
 };
 
 window.deleteDomainCookies = async function(domain) {
-  if (!confirm(`Deseja remover todos os cookies salvos de "${domain}"?`)) return;
+  if (!(await showSettingsConfirm(`Deseja remover todos os cookies salvos de "${domain}"?`))) return;
   const api = window.vortexAPI || window.parent?.vortexAPI;
   if (api && api.clearCookiesDomain) {
     await api.clearCookiesDomain(domain);
@@ -847,12 +911,12 @@ document.getElementById('cookiesSearchInput')?.addEventListener('input', (e) => 
 
 // Botão excluir todos os cookies
 document.getElementById('btnClearAllCookiesBtn')?.addEventListener('click', async () => {
-  if (!confirm('Atenção: Isso excluirá TODOS os cookies e sessões ativas de sites. Deseja continuar?')) return;
+  if (!(await showSettingsConfirm('Atenção: Isso excluirá TODOS os cookies e sessões ativas de sites. Deseja continuar?'))) return;
   const api = window.vortexAPI || window.parent?.vortexAPI;
   if (api && api.clearAllCookies) {
     await api.clearAllCookies();
     await loadStoredCookies();
-    alert('Todos os cookies foram removidos com sucesso!');
+    showSettingsToast('Todos os cookies foram removidos com sucesso!');
   }
 });
 

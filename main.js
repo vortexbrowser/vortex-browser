@@ -21,9 +21,8 @@ app.commandLine.appendSwitch('enable-quic');
 app.commandLine.appendSwitch('enable-tcp-fast-open');
 app.commandLine.appendSwitch('enable-features', 'CanvasOopRasterization');
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,BlockInsecurePrivateNetworkRequests,InsecureDownloadWarnings');
-// Compatibilidade total com portais legados (DATASUS, Governamentais, Intranets, HTTP misto)
+// Compatibilidade com portais legados HTTP misto (DATASUS, Governamentais) mantendo validação SSL para a web pública
 app.commandLine.appendSwitch('allow-running-insecure-content');
-app.commandLine.appendSwitch('ignore-certificate-errors');
 
 const vortexDataDir = path.join(app.getPath('appData'), 'VortexBrowserData');
 try {
@@ -346,6 +345,55 @@ function getActiveWindow() {
   return BrowserWindow.getFocusedWindow() || mainWindow || BrowserWindow.getAllWindows()[0] || null;
 }
 
+// Recupera o foco nativo de teclado no Windows após fechamento de diálogos modais ou alternância de webviews
+function recoverWindowKeyboardFocus(win = null) {
+  const target = (win && !win.isDestroyed()) ? win : getActiveWindow();
+  if (!target || target.isDestroyed()) return;
+  try {
+    if (process.platform === 'win32') {
+      target.blur();
+      setTimeout(() => {
+        try {
+          if (!target.isDestroyed()) {
+            target.focus();
+            if (target.webContents && !target.webContents.isDestroyed()) {
+              target.webContents.focus();
+            }
+          }
+        } catch (e) {}
+      }, 25);
+    } else {
+      target.focus();
+      if (target.webContents && !target.webContents.isDestroyed()) {
+        target.webContents.focus();
+      }
+    }
+  } catch (e) {}
+}
+
+function isTrustedGovOrLocalHost(rawUrl) {
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase();
+    if (
+      h === 'localhost' ||
+      h === '127.0.0.1' ||
+      h === '::1' ||
+      h.endsWith('.gov.br') ||
+      h.endsWith('.jus.br') ||
+      h.endsWith('.leg.br') ||
+      h.endsWith('.mil.br') ||
+      h.endsWith('.local') ||
+      h.endsWith('.intranet')
+    ) {
+      return true;
+    }
+    if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(h)) {
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
 // Lista ampliada e eficiente de bloqueio de anúncios e telemetria (AdBlocker / Privacy Shield)
 const TRACKER_BLOCK_LIST = [
   // Google Ads, Analytics & Telemetry
@@ -502,16 +550,17 @@ async function downloadFtpUrl(ftpUrl, originWin = null) {
     const downloadsDir = app.getPath('downloads');
     const defaultPath = path.join(downloadsDir, fileName);
 
-    const chosenPath = dialog.showSaveDialogSync(targetWin, {
+    const saveRes = await dialog.showSaveDialog(targetWin || undefined, {
       title: 'Salvar Arquivo FTP Como',
       defaultPath: defaultPath,
       properties: ['showOverwriteConfirmation']
     });
+    recoverWindowKeyboardFocus(targetWin);
 
-    if (!chosenPath) {
+    if (saveRes.canceled || !saveRes.filePath) {
       return;
     }
-    localPath = chosenPath;
+    localPath = saveRes.filePath;
 
     client = new ftp.Client();
     client.ftp.verbose = false;
@@ -848,6 +897,7 @@ function attachDownloadHandler(targetSession, isIncognito = false) {
       if (waitingForDialog && currentSavePath) {
         waitingForDialog = false;
         pendingDialogCount = Math.max(0, pendingDialogCount - 1);
+        recoverWindowKeyboardFocus(targetWin);
       }
 
       if (currentSavePath) {
@@ -872,6 +922,7 @@ function attachDownloadHandler(targetSession, isIncognito = false) {
       if (waitingForDialog) {
         waitingForDialog = false;
         pendingDialogCount = Math.max(0, pendingDialogCount - 1);
+        recoverWindowKeyboardFocus(targetWin);
       }
 
       const finalSavePath = item.getSavePath ? item.getSavePath() : '';
@@ -1386,7 +1437,14 @@ ipcMain.handle('get-cursor-point', async (event) => {
   return resolveCursorPoint(event);
 });
 
+ipcMain.on('recover-keyboard-focus', (event) => {
+  if (!isTrustedSender(event)) return;
+  const win = BrowserWindow.fromWebContents(event.sender) || getActiveWindow();
+  recoverWindowKeyboardFocus(win);
+});
+
 ipcMain.on('set-adblock-enabled', (event, enabled) => {
+  if (!isTrustedSender(event)) return;
   adBlockStats.enabled = !!enabled;
 });
 
@@ -1408,12 +1466,14 @@ ipcMain.handle('set-download-settings', (event, settings) => {
 
 // IPC para acionar download FTP
 ipcMain.on('download-ftp', (event, url) => {
+  if (!isTrustedSender(event)) return;
   const win = BrowserWindow.fromWebContents(event.sender) || getActiveWindow();
   if (url) downloadFtpUrl(url, win);
 });
 
 // IPC para acionar download HTTP (aceita string URL ou { url, referer, webContentsId })
 ipcMain.on('download-url', (event, payload) => {
+  if (!isTrustedSender(event)) return;
   let url = '';
   let referer = '';
   let sourceWc = null;
@@ -1432,17 +1492,17 @@ ipcMain.on('download-url', (event, payload) => {
 // IPC para mostrar arquivo baixado na pasta
 ipcMain.on('show-item-in-folder', (event, fullPath) => {
   if (!isTrustedSender(event)) return;
-  if (fullPath && fs.existsSync(fullPath)) {
+  if (fullPath && typeof fullPath === 'string' && !fullPath.startsWith('\\\\') && fs.existsSync(fullPath)) {
     shell.showItemInFolder(fullPath);
   } else {
     shell.openPath(app.getPath('downloads'));
   }
 });
 
-// IPC para abrir arquivo baixado
+// IPC para abrir arquivo baixado (bloqueia caminhos UNC remotos por segurança)
 ipcMain.on('open-path', (event, fullPath) => {
   if (!isTrustedSender(event)) return;
-  if (fullPath && fs.existsSync(fullPath)) {
+  if (fullPath && typeof fullPath === 'string' && !fullPath.startsWith('\\\\') && fs.existsSync(fullPath)) {
     shell.openPath(fullPath);
   }
 });
@@ -1450,11 +1510,14 @@ ipcMain.on('open-path', (event, fullPath) => {
 // IPC para descompactar arquivo .ZIP automaticamente (Super Download Manager / CNES TXT)
 ipcMain.handle('extract-zip', async (event, zipFilePath) => {
   if (!isTrustedSender(event)) return { success: false, error: 'Acesso negado' };
-  if (!zipFilePath || !fs.existsSync(zipFilePath)) {
+  if (!zipFilePath || typeof zipFilePath !== 'string' || zipFilePath.startsWith('\\\\') || !fs.existsSync(zipFilePath)) {
     return { success: false, error: 'Arquivo ZIP não encontrado no disco.' };
   }
   try {
     const ext = path.extname(zipFilePath).toLowerCase();
+    if (ext !== '.zip') {
+      return { success: false, error: 'Apenas arquivos .zip são suportados para extração automática.' };
+    }
     const baseName = path.basename(zipFilePath, ext);
     const parentDir = path.dirname(zipFilePath);
     const targetFolder = path.join(parentDir, baseName);
@@ -1471,9 +1534,16 @@ ipcMain.handle('extract-zip', async (event, zipFilePath) => {
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          `Expand-Archive -LiteralPath '${zipFilePath.replace(/'/g, "''")}' -DestinationPath '${targetFolder.replace(/'/g, "''")}' -Force`
+          'Expand-Archive -LiteralPath $env:VORTEX_ZIP_SRC -DestinationPath $env:VORTEX_ZIP_DST -Force'
         ],
-        { timeout: 60000 },
+        {
+          timeout: 60000,
+          env: {
+            ...process.env,
+            VORTEX_ZIP_SRC: zipFilePath,
+            VORTEX_ZIP_DST: targetFolder
+          }
+        },
         (err) => {
           if (err) reject(err);
           else resolve();
@@ -1505,7 +1575,7 @@ ipcMain.handle('read-text-file-preview', async (event, filePath) => {
     let targetPath = filePath;
     if (!targetPath) {
       const win = BrowserWindow.fromWebContents(event.sender) || getActiveWindow();
-      const chosen = dialog.showOpenDialogSync(win, {
+      const openRes = await dialog.showOpenDialog(win || undefined, {
         title: 'Abrir Arquivo TXT / CSV no Visualizador Vortex',
         defaultPath: app.getPath('downloads'),
         properties: ['openFile'],
@@ -1514,8 +1584,9 @@ ipcMain.handle('read-text-file-preview', async (event, filePath) => {
           { name: 'Todos os Arquivos', extensions: ['*'] }
         ]
       });
-      if (!chosen || !chosen.length) return { success: false, canceled: true };
-      targetPath = chosen[0];
+      recoverWindowKeyboardFocus(win);
+      if (openRes.canceled || !openRes.filePaths || !openRes.filePaths.length) return { success: false, canceled: true };
+      targetPath = openRes.filePaths[0];
     }
 
     if (!fs.existsSync(targetPath)) {
@@ -1636,6 +1707,7 @@ ipcMain.handle('translate-batch', async (event, { texts, targetLang = 'pt' }) =>
 
 // Limpeza de rastros ao fechar / modo privado
 ipcMain.on('clear-browsing-data', async (event) => {
+  if (!isTrustedSender(event)) return;
   await session.defaultSession.clearStorageData({
     storages: ['cookies', 'localstorage', 'cache']
   });
@@ -1643,7 +1715,8 @@ ipcMain.on('clear-browsing-data', async (event) => {
 });
 
 // Abertura de nova janela isolada
-ipcMain.on('open-new-window', () => {
+ipcMain.on('open-new-window', (event) => {
+  if (!isTrustedSender(event)) return;
   createWindow();
 });
 
@@ -2209,20 +2282,22 @@ ipcMain.handle('capture-page', async (event, { targetWebContentsId }) => {
 });
 
 ipcMain.handle('save-screenshot-dialog', async (event, { dataUrl, defaultName }) => {
+  if (!isTrustedSender(event)) return { success: false, error: 'Acesso negado' };
   try {
     const win = BrowserWindow.fromWebContents(event.sender) || getActiveWindow();
     const base64Data = dataUrl.replace(/^data:image\/png;base64,/, '');
     const buffer = Buffer.from(base64Data, 'base64');
-    
-    const savePath = dialog.showSaveDialogSync(win, {
+
+    const saveRes = await dialog.showSaveDialog(win || undefined, {
       title: 'Salvar Captura de Tela',
       defaultPath: path.join(app.getPath('pictures') || app.getPath('downloads'), defaultName || `Vortex_Screenshot_${Date.now()}.png`),
       filters: [{ name: 'Imagens PNG', extensions: ['png'] }]
     });
+    recoverWindowKeyboardFocus(win);
 
-    if (savePath) {
-      fs.writeFileSync(savePath, buffer);
-      return { success: true, path: savePath };
+    if (!saveRes.canceled && saveRes.filePath) {
+      fs.writeFileSync(saveRes.filePath, buffer);
+      return { success: true, path: saveRes.filePath };
     }
     return { success: false, canceled: true };
   } catch (err) {
@@ -2361,6 +2436,7 @@ function setupAutoUpdater() {
       defaultId: 0,
       cancelId: 1
     }).then(({ response }) => {
+      recoverWindowKeyboardFocus(targetWin);
       if (response === 0) {
         try {
           autoUpdater.quitAndInstall(false, true);
@@ -2368,7 +2444,7 @@ function setupAutoUpdater() {
           console.error('Erro ao reiniciar para aplicar atualização:', e);
         }
       }
-    }).catch(() => {});
+    }).catch(() => { recoverWindowKeyboardFocus(targetWin); });
   });
 }
 
@@ -2516,11 +2592,12 @@ app.whenReady().then(() => {
           defaultId: 0,
           cancelId: 1
         }).then(({ response }) => {
+          recoverWindowKeyboardFocus(targetWin);
           if (response === 0 && direct.downloadUrl) {
             console.log('[AutoUpdater] Baixando instalador da nova versão:', direct.downloadUrl);
             session.defaultSession.downloadURL(direct.downloadUrl);
           }
-        }).catch(() => {});
+        }).catch(() => { recoverWindowKeyboardFocus(targetWin); });
       }
     } catch (e) {
       console.warn('[AutoUpdater] Erro no fallback de verificação:', e.message);
@@ -2555,10 +2632,15 @@ app.whenReady().then(() => {
       webPreferences.allowRunningInsecureContent = true;
     });
 
-    // Permitir certificados de servidores governamentais / internos sem quebrar a navegação
+    // Permitir certificados ICP-Brasil / legados APENAS em portais governamentais e redes locais;
+    // sites públicos da internet mantêm validação TLS/SSL estrita contra ataques MITM.
     contents.on('certificate-error', (event, url, error, certificate, callback) => {
-      event.preventDefault();
-      callback(true);
+      if (isTrustedGovOrLocalHost(url)) {
+        event.preventDefault();
+        callback(true);
+      } else {
+        callback(false);
+      }
     });
 
     // Intercepta window.open ou links com target="_blank"
@@ -2633,10 +2715,15 @@ app.whenReady().then(() => {
     });
 
     // Intercepta navegações diretas para evitar que o SO repasse para o navegador padrão (Edge)
+    // e impede que páginas web acessem arquivos locais (file://)
     contents.on('will-navigate', (event, url) => {
       if (url.startsWith('ftp://')) {
         event.preventDefault();
         downloadFtpUrl(url);
+        return;
+      }
+      if (url.startsWith('file://') && contents.getType && contents.getType() === 'webview') {
+        event.preventDefault();
         return;
       }
     });

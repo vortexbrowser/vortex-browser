@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('vortexAPI', {
   isMaximized: () => ipcRenderer.invoke('window-is-maximized'),
   onWindowStateChange: (callback) => ipcRenderer.on('window-maximized-change', (event, isMaximized) => callback(isMaximized)),
   openNewWindow: () => ipcRenderer.send('open-new-window'),
+  recoverFocus: () => ipcRenderer.send('recover-keyboard-focus'),
   openPrivateTab: (url) => ipcRenderer.send('open-private-tab', url || null),
   getBlockStats: () => ipcRenderer.sendSync('get-block-stats'),
   getCursorPoint: () => ipcRenderer.sendSync('get-cursor-point'),

@@ -311,8 +311,12 @@ function openChromeClearModal() {
     const uAvatar = document.getElementById('clearModalAvatar');
     if (uName) uName.innerText = profile.name || 'Usuário Vortex';
     if (uEmail) uEmail.innerText = profile.email || 'Conta local';
-    if (uAvatar && profile.photoUrl) {
-      uAvatar.innerHTML = `<img src="${profile.photoUrl}" alt="Avatar">`;
+    if (uAvatar && profile.photoUrl && /^(https?:|data:image\/)/i.test(profile.photoUrl)) {
+      const img = document.createElement('img');
+      img.src = profile.photoUrl;
+      img.alt = 'Avatar';
+      uAvatar.innerHTML = '';
+      uAvatar.appendChild(img);
     }
   } catch(e) {}
 
@@ -1100,10 +1104,11 @@ window.vortexAPI.onDownloadStarted((data) => {
     toast.id = toastId;
     downloadToastContainer.appendChild(toast);
   }
+  const safeName = typeof escapeHtml === 'function' ? escapeHtml(data.fileName) : String(data.fileName || '');
   toast.innerHTML = `
     <span style="font-size:20px">⬇️</span>
     <div style="flex:1">
-      <div style="font-weight:600">Baixando: ${data.fileName}</div>
+      <div style="font-weight:600">Baixando: ${safeName}</div>
       <div class="download-toast-progress">Download iniciado...</div>
     </div>
   `;
@@ -1172,11 +1177,12 @@ window.vortexAPI.onDownloadCompleted((data) => {
       const isZip = lowerName.endsWith('.zip');
       const isTxtOrCsv = lowerName.endsWith('.txt') || lowerName.endsWith('.csv') || lowerName.endsWith('.log');
 
+      const safeDoneName = typeof escapeHtml === 'function' ? escapeHtml(data.fileName) : String(data.fileName || '');
       toast.innerHTML = `
         <span style="font-size:20px">✅</span>
         <div style="flex:1">
           <div style="font-weight:600">Download concluído!</div>
-          <div class="download-toast-progress">${data.fileName} salvo com sucesso.</div>
+          <div class="download-toast-progress">${safeDoneName} salvo com sucesso.</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
             ${data.savePath ? `<button class="btn-open-folder" style="background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.25);color:var(--text-main,#fff);border-radius:4px;padding:3px 8px;font-size:11px;cursor:pointer;">📂 Abrir pasta</button>` : ''}
             ${(data.savePath && isZip) ? `<button class="btn-extract-zip" style="background:rgba(16,185,129,0.2);border:1px solid rgba(16,185,129,0.5);color:#34d399;border-radius:4px;padding:3px 8px;font-size:11px;font-weight:600;cursor:pointer;">📦 Extrair ZIP</button>` : ''}
@@ -1214,11 +1220,12 @@ window.vortexAPI.onDownloadCompleted((data) => {
       }
     } else {
       toast.style.borderColor = '#ef4444';
+      const safeErrName = typeof escapeHtml === 'function' ? escapeHtml(data.fileName) : String(data.fileName || '');
       toast.innerHTML = `
         <span style="font-size:20px">⚠️</span>
         <div style="flex:1">
           <div style="font-weight:600">Download ${data.state === 'interrupted' ? 'falhou' : 'cancelado'}</div>
-          <div class="download-toast-progress">${data.fileName}</div>
+          <div class="download-toast-progress">${safeErrName}</div>
         </div>
       `;
     }
@@ -1292,13 +1299,15 @@ function renderBookmarksBar() {
       } catch(e) {}
     }
 
-    let favContent = b.icon || '🔖';
+    const safeTitle = typeof escapeHtml === 'function' ? escapeHtml(b.title || '') : String(b.title || '');
+    const safeIcon = typeof escapeHtml === 'function' ? escapeHtml(b.icon || '🔖') : '🔖';
+    let favContent = safeIcon;
     if (domain) {
       const gFavicon = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`;
-      favContent = `<img src="${gFavicon}" alt="" onerror="this.outerHTML='<span>${b.icon || '🔖'}</span>'">`;
+      favContent = `<img src="${gFavicon}" alt="" onerror="this.remove()">`;
     }
 
-    item.innerHTML = `<span class="bookmark-fav">${favContent}</span><span>${b.title}</span>`;
+    item.innerHTML = `<span class="bookmark-fav">${favContent}</span><span>${safeTitle}</span>`;
     item.addEventListener('click', () => navigateTo(b.url));
     bar.appendChild(item);
   });
@@ -1912,73 +1921,106 @@ function createWebview(id, url) {
 
 function switchTab(id) {
   activeTabId = id;
+
+  // Se Split View estiver ativo, desativa ao trocar para outra guia para impedir tela duplicada lado a lado
+  try {
+    if (typeof splitViewActive !== 'undefined' && splitViewActive && typeof disableSplitView === 'function') {
+      disableSplitView();
+    } else if (viewsContainerEl) {
+      viewsContainerEl.classList.remove('split-view-active');
+    }
+  } catch (e) {}
+
+  // PASSO 1: Sempre ocultar TODAS as abas/webviews inativas primeiro e limpar classes de split
+  // (garante que nunca fiquem duas abas visíveis simultaneamente mesmo se algum listener falhar)
   tabs.forEach(t => {
-    if (t.id === id) {
-      t.tabEl.classList.add('active');
-      t.lastActiveAt = Date.now();
-
-      // Despertar aba suspensa caso estivesse dormindo
-      if (t.isSuspended) {
-        wakeUpSuspendedTab(t);
+    if (t.id !== id) {
+      t.tabEl?.classList.remove('active');
+      if (t.webview) {
+        t.webview.classList.remove('split-primary', 'split-secondary');
+        if (document.activeElement === t.webview) {
+          try { t.webview.blur(); } catch (e) {}
+        }
+        t.webview.style.display = 'none';
       }
-
-      if (t.isSettings && t.webview) {
-        homeViewEl.style.display = 'none';
-        t.webview.style.display = 'block';
-        addressInputEl.value = 'vortex://configuracoes';
-        updateSecurityBadge('vortex://configuracoes');
-      } else if (t.isHistory && t.webview) {
-        homeViewEl.style.display = 'none';
-        t.webview.style.display = 'block';
-        addressInputEl.value = 'vortex://historico';
-        updateSecurityBadge('vortex://historico');
-      } else if (t.isBookmarks && t.webview) {
-        homeViewEl.style.display = 'none';
-        t.webview.style.display = 'block';
-        addressInputEl.value = 'vortex://favoritos';
-        updateSecurityBadge('vortex://favoritos');
-      } else if (t.isViewSource && t.webview) {
-        homeViewEl.style.display = 'none';
-        t.webview.style.display = 'block';
-        addressInputEl.value = t.url || '';
-        updateSecurityBadge(t.url || '');
-      } else if (t.isExtensions && t.webview) {
-        homeViewEl.style.display = 'none';
-        t.webview.style.display = 'block';
-        addressInputEl.value = 'vortex://extensoes';
-        updateSecurityBadge('vortex://extensoes');
-      } else if (t.webview && t.url && t.url !== 'about:blank') {
-        homeViewEl.style.display = 'none';
-        t.webview.style.display = 'flex';
-        addressInputEl.value = t.url || '';
-        updateSecurityBadge(t.url || '');
-      } else {
-        if (t.webview) t.webview.style.display = 'none';
-        homeViewEl.style.display = 'flex';
-        addressInputEl.value = '';
-        updateSecurityBadge('');
-        updateStarState('');
-      }
-      updateNavButtons();
-      // Update star state when switching tabs
-      const activeT = tabs.find(item => item.id === id);
-      if (activeT && activeT.url && !activeT.isSettings && !activeT.isHistory && !activeT.isBookmarks && !activeT.isExtensions) {
-        updateStarState(activeT.url);
-      }
-      if (typeof syncTranslatePopupUI === 'function') syncTranslatePopupUI(activeT);
-    } else {
-      t.tabEl.classList.remove('active');
-      if (t.webview) t.webview.style.display = 'none';
     }
   });
-  linkPreviewTooltipEl.style.display = 'none';
-  closeFindBar();
-  closeCookieConsentPrompt();
-  if (typeof closeDockedDevTools === 'function') {
-    const cur = getActiveTab();
-    if (cur && cur.webview) closeDockedDevTools(cur.webview);
+
+  // PASSO 2: Ativar somente a guia selecionada
+  const targetTab = tabs.find(item => item.id === id);
+  if (targetTab) {
+    targetTab.tabEl?.classList.add('active');
+    targetTab.lastActiveAt = Date.now();
+    if (targetTab.webview) {
+      targetTab.webview.classList.remove('split-primary', 'split-secondary');
+    }
+
+    // Despertar aba suspensa caso estivesse dormindo
+    if (targetTab.isSuspended) {
+      wakeUpSuspendedTab(targetTab);
+    }
+
+    if (targetTab.isSettings && targetTab.webview) {
+      homeViewEl.style.display = 'none';
+      targetTab.webview.style.display = 'block';
+      addressInputEl.value = 'vortex://configuracoes';
+      updateSecurityBadge('vortex://configuracoes');
+    } else if (targetTab.isHistory && targetTab.webview) {
+      homeViewEl.style.display = 'none';
+      targetTab.webview.style.display = 'block';
+      addressInputEl.value = 'vortex://historico';
+      updateSecurityBadge('vortex://historico');
+    } else if (targetTab.isBookmarks && targetTab.webview) {
+      homeViewEl.style.display = 'none';
+      targetTab.webview.style.display = 'block';
+      addressInputEl.value = 'vortex://favoritos';
+      updateSecurityBadge('vortex://favoritos');
+    } else if (targetTab.isViewSource && targetTab.webview) {
+      homeViewEl.style.display = 'none';
+      targetTab.webview.style.display = 'block';
+      addressInputEl.value = targetTab.url || '';
+      updateSecurityBadge(targetTab.url || '');
+    } else if (targetTab.isExtensions && targetTab.webview) {
+      homeViewEl.style.display = 'none';
+      targetTab.webview.style.display = 'block';
+      addressInputEl.value = 'vortex://extensoes';
+      updateSecurityBadge('vortex://extensoes');
+    } else if (targetTab.webview && targetTab.url && targetTab.url !== 'about:blank') {
+      homeViewEl.style.display = 'none';
+      targetTab.webview.style.display = 'flex';
+      addressInputEl.value = targetTab.url || '';
+      updateSecurityBadge(targetTab.url || '');
+    } else {
+      if (targetTab.webview) targetTab.webview.style.display = 'none';
+      homeViewEl.style.display = 'flex';
+      addressInputEl.value = '';
+      updateSecurityBadge('');
+      updateStarState('');
+      // Ao voltar para a tela inicial, garante foco no documento host para digitação imediata
+      try { window.focus(); } catch (e) {}
+    }
+
+    try { updateNavButtons(); } catch (e) {}
+    try {
+      if (targetTab.url && !targetTab.isSettings && !targetTab.isHistory && !targetTab.isBookmarks && !targetTab.isExtensions) {
+        updateStarState(targetTab.url);
+      }
+    } catch (e) {}
+    try {
+      if (typeof syncTranslatePopupUI === 'function') syncTranslatePopupUI(targetTab);
+    } catch (e) {}
   }
-  updateIncognitoUI();
+
+  if (linkPreviewTooltipEl) linkPreviewTooltipEl.style.display = 'none';
+  try { closeFindBar(); } catch (e) {}
+  try { closeCookieConsentPrompt(); } catch (e) {}
+  try {
+    if (typeof closeDockedDevTools === 'function') {
+      const cur = getActiveTab();
+      if (cur && cur.webview) closeDockedDevTools(cur.webview);
+    }
+  } catch (e) {}
+  try { updateIncognitoUI(); } catch (e) {}
 }
 
 // Suspende abas inativas para economizar memória RAM (Sleeping Tabs)
@@ -2054,10 +2096,18 @@ function closeTab(id) {
 
   if (tabToRemove.webview) {
     if (typeof closeDockedDevTools === 'function') {
-      closeDockedDevTools(tabToRemove.webview);
+      try { closeDockedDevTools(tabToRemove.webview); } catch (e) {}
+    }
+    if (document.activeElement === tabToRemove.webview) {
+      try { tabToRemove.webview.blur(); } catch (e) {}
     }
     tabToRemove.webview.remove();
   }
+  try {
+    if (typeof splitViewActive !== 'undefined' && splitViewActive && (id === activeTabId || id === splitSecondaryTabId)) {
+      disableSplitView();
+    }
+  } catch (e) {}
   tabToRemove.tabEl.remove();
   // Limpar partição anônima da memória ao fechar a aba
   incognitoTabIds.delete(id);
@@ -2077,8 +2127,20 @@ function updateNavButtons() {
   const cur = getActiveTab();
   const backBtn = document.getElementById('btnBack');
   const fwdBtn = document.getElementById('btnForward');
-  if (backBtn) backBtn.style.opacity = (cur && cur.webview && cur.webview.canGoBack && cur.webview.canGoBack()) ? '1' : '0.4';
-  if (fwdBtn) fwdBtn.style.opacity = (cur && cur.webview && cur.webview.canGoForward && cur.webview.canGoForward()) ? '1' : '0.4';
+  let canBack = false;
+  let canFwd = false;
+  try {
+    if (cur && cur.webview && typeof cur.webview.canGoBack === 'function') {
+      canBack = !!cur.webview.canGoBack();
+    }
+  } catch (e) {}
+  try {
+    if (cur && cur.webview && typeof cur.webview.canGoForward === 'function') {
+      canFwd = !!cur.webview.canGoForward();
+    }
+  } catch (e) {}
+  if (backBtn) backBtn.style.opacity = canBack ? '1' : '0.4';
+  if (fwdBtn) fwdBtn.style.opacity = canFwd ? '1' : '0.4';
 }
 
 // ── Navegação ─────────────────────────────
@@ -2525,17 +2587,17 @@ document.querySelectorAll('.tile').forEach(tile => {
 // ── Botões da barra de navegação ──────────
 document.getElementById('btnBack').addEventListener('click', () => {
   const cur = getActiveTab();
-  if (cur && cur.webview && cur.webview.canGoBack()) cur.webview.goBack();
+  try { if (cur && cur.webview && cur.webview.canGoBack && cur.webview.canGoBack()) cur.webview.goBack(); } catch (e) {}
 });
 
 document.getElementById('btnForward').addEventListener('click', () => {
   const cur = getActiveTab();
-  if (cur && cur.webview && cur.webview.canGoForward()) cur.webview.goForward();
+  try { if (cur && cur.webview && cur.webview.canGoForward && cur.webview.canGoForward()) cur.webview.goForward(); } catch (e) {}
 });
 
 document.getElementById('btnReload').addEventListener('click', () => {
   const cur = getActiveTab();
-  if (cur && cur.webview) cur.webview.reload();
+  try { if (cur && cur.webview && typeof cur.webview.reload === 'function') cur.webview.reload(); } catch (e) {}
 });
 
 document.getElementById('btnHome').addEventListener('click', () => {
@@ -2773,9 +2835,11 @@ function closeFindBar() {
   if (!findBarEl) return;
   findBarEl.style.display = 'none';
   const cur = getActiveTab();
-  if (cur && cur.webview && typeof cur.webview.stopFindInPage === 'function') {
-    cur.webview.stopFindInPage('clearSelection');
-  }
+  try {
+    if (cur && cur.webview && typeof cur.webview.stopFindInPage === 'function') {
+      cur.webview.stopFindInPage('clearSelection');
+    }
+  } catch (e) {}
   const info = document.getElementById('findResultInfo');
   if (info) info.innerText = '';
 }
@@ -2785,7 +2849,7 @@ function findInPage(forward = true) {
   if (!cur || !cur.webview || !findInputEl) return;
   const query = findInputEl.value.trim();
   if (!query) return;
-  cur.webview.findInPage(query, { forward, findNext: true });
+  try { cur.webview.findInPage(query, { forward, findNext: true }); } catch (e) {}
 }
 
 if (findInputEl) {
@@ -2797,8 +2861,10 @@ if (findInputEl) {
     const cur = getActiveTab();
     if (!cur || !cur.webview) return;
     const query = findInputEl.value.trim();
-    if (query) cur.webview.findInPage(query);
-    else cur.webview.stopFindInPage('clearSelection');
+    try {
+      if (query) cur.webview.findInPage(query);
+      else if (typeof cur.webview.stopFindInPage === 'function') cur.webview.stopFindInPage('clearSelection');
+    } catch (e) {}
   });
 }
 
@@ -2883,6 +2949,24 @@ btnMenuDots.addEventListener('click', (e) => {
     dotsMenu.classList.add('open');
   }
 });
+
+// Proteção contra bloqueio de foco de teclado no Windows Electron:
+// Ao clicar em qualquer input/textarea do navegador, libera o foco preso de webviews e recupera o HWND se necessário.
+document.addEventListener('mousedown', (e) => {
+  const inputTarget = e.target && e.target.closest ? e.target.closest('input, textarea, [contenteditable="true"]') : null;
+  if (!inputTarget) return;
+  try {
+    if (document.activeElement && document.activeElement.tagName === 'WEBVIEW') {
+      document.activeElement.blur();
+    }
+    if (!document.hasFocus() && window.vortexAPI?.recoverFocus) {
+      window.vortexAPI.recoverFocus();
+      setTimeout(() => {
+        try { inputTarget.focus(); } catch (err) {}
+      }, 60);
+    }
+  } catch (err) {}
+}, true);
 
 // Listener global: fecha qualquer popup se clicar fora dele e fora do seu botão disparador
 document.addEventListener('pointerdown', (e) => {
@@ -3904,38 +3988,7 @@ window.addEventListener('message', async (event) => {
   }
 });
 
-// ── Inicia com a primeira aba ou sessão personalizada ─────────────
-(function initStartupSession() {
-  try {
-    const s = JSON.parse(localStorage.getItem('vortex-settings') || '{}');
-    if (s.startup === 'lastSession') {
-      const savedUrls = JSON.parse(localStorage.getItem('vortex-last-session-urls') || '[]');
-      if (savedUrls && Array.isArray(savedUrls) && savedUrls.length > 0) {
-        // Filtra URLs válidas para restaurar
-        const validUrls = savedUrls.filter(u => typeof u === 'string' && u.trim().length > 0 && !u.startsWith('about:blank'));
-        if (validUrls.length > 0) {
-          validUrls.forEach(url => createTab(url));
-          return;
-        }
-      }
-    } else if (s.startup === 'customUrl' && s.homePage && s.homePage.trim()) {
-      let hp = s.homePage.trim();
-      if (!hp.includes('://') && !hp.startsWith('about:') && !hp.startsWith('data:')) {
-        hp = 'https://' + hp;
-      }
-      createTab(hp);
-      return;
-    } else if (s.homePage && s.homePage.trim() && s.startup !== 'newtab' && s.startup !== 'home' && s.startup !== 'lastSession') {
-      let hp = s.homePage.trim();
-      if (!hp.includes('://') && !hp.startsWith('about:') && !hp.startsWith('data:')) {
-        hp = 'https://' + hp;
-      }
-      createTab(hp);
-      return;
-    }
-  } catch(e) {}
-  createTab();
-})();
+// (A inicialização da primeira aba foi movida para o final do renderer.js após todos os módulos serem registrados)
 
 // Salva periodicamente as URLs abertas para 'lastSession'
 function persistSessionUrls() {
@@ -4072,16 +4125,25 @@ const profilePopupEmailEl = document.getElementById('profilePopupEmail');
 function updateProfileButton() {
   try {
     const p = JSON.parse(localStorage.getItem('vortex-profile-cache') || '{}');
-    const avatarUrl = p.photoUrl || p.avatarUrl || null;
+    const rawAvatarUrl = p.photoUrl || p.avatarUrl || null;
+    const avatarUrl = (rawAvatarUrl && /^(https?:|data:image\/)/i.test(rawAvatarUrl)) ? rawAvatarUrl : null;
+    const safeInitial = escapeHtml(((p.name || p.email || '?')[0] || '?').toUpperCase());
 
     if (btnProfileMenuEl) {
       if (p.email) {
         btnProfileMenuEl.classList.add('has-profile');
+        btnProfileMenuEl.innerHTML = '';
         if (avatarUrl) {
-          btnProfileMenuEl.innerHTML = `<img src="${avatarUrl}" class="profile-avatar-img" alt="Avatar" onerror="this.onerror=null;this.parentElement.innerHTML='<span class=\\'profile-initial\\'>${(p.name || p.email)[0].toUpperCase()}</span>';">`;
+          const img = document.createElement('img');
+          img.src = avatarUrl;
+          img.className = 'profile-avatar-img';
+          img.alt = 'Avatar';
+          img.onerror = () => {
+            btnProfileMenuEl.innerHTML = `<span class="profile-initial">${safeInitial}</span>`;
+          };
+          btnProfileMenuEl.appendChild(img);
         } else {
-          const initial = (p.name || p.email)[0].toUpperCase();
-          btnProfileMenuEl.innerHTML = `<span class="profile-initial">${initial}</span>`;
+          btnProfileMenuEl.innerHTML = `<span class="profile-initial">${safeInitial}</span>`;
         }
       } else {
         btnProfileMenuEl.classList.remove('has-profile');
@@ -4090,7 +4152,15 @@ function updateProfileButton() {
     }
     if (profilePopupAvatarEl) {
       if (p.email && avatarUrl) {
-        profilePopupAvatarEl.innerHTML = `<img src="${avatarUrl}" class="profile-avatar-img" alt="Avatar" onerror="this.onerror=null;this.textContent='${(p.name || p.email)[0].toUpperCase()}';">`;
+        profilePopupAvatarEl.innerHTML = '';
+        const img = document.createElement('img');
+        img.src = avatarUrl;
+        img.className = 'profile-avatar-img';
+        img.alt = 'Avatar';
+        img.onerror = () => {
+          profilePopupAvatarEl.textContent = (p.name || p.email || '?')[0].toUpperCase();
+        };
+        profilePopupAvatarEl.appendChild(img);
       } else {
         profilePopupAvatarEl.textContent = p.email ? (p.name || p.email)[0].toUpperCase() : '?';
       }
@@ -5535,17 +5605,23 @@ function positionTranslatePopup() {
 }
 
 function syncTranslatePopupUI(tab) {
-  const isTr = !!(tab && tab.isTranslated);
-  btnTranslateOriginalEl?.classList.toggle('active', !isTr);
-  btnTranslateTargetEl?.classList.toggle('active', isTr);
-  btnTranslatePageEl?.classList.toggle('active', isTr);
-  if (btnTranslateTargetEl) btnTranslateTargetEl.textContent = currentTargetLangLabel;
-  if (btnTranslateOriginalEl) {
-    btnTranslateOriginalEl.textContent = (tab && tab.detectedLangLabel) ? tab.detectedLangLabel : 'Idioma detectado';
-  }
-  if (translateStatusLabelEl && !isTranslatingNow) {
-    translateStatusLabelEl.textContent = isTr ? '✓ Página traduzida' : '';
-  }
+  try {
+    const isTr = !!(tab && tab.isTranslated);
+    const origEl = document.getElementById('btnTranslateOriginal');
+    const targetEl = document.getElementById('btnTranslateTarget');
+    const pageBtnEl = document.getElementById('btnTranslatePage');
+    const statusEl = document.getElementById('translateStatusLabel');
+    origEl?.classList.toggle('active', !isTr);
+    targetEl?.classList.toggle('active', isTr);
+    pageBtnEl?.classList.toggle('active', isTr);
+    if (targetEl) targetEl.textContent = typeof currentTargetLangLabel === 'string' ? currentTargetLangLabel : 'português';
+    if (origEl) {
+      origEl.textContent = (tab && tab.detectedLangLabel) ? tab.detectedLangLabel : 'Idioma detectado';
+    }
+    if (statusEl && (typeof isTranslatingNow === 'undefined' || !isTranslatingNow)) {
+      statusEl.textContent = isTr ? '✓ Página traduzida' : '';
+    }
+  } catch (e) {}
 }
 
 async function performInPlaceTranslation(targetLang = currentTargetLangCode) {
@@ -5931,6 +6007,38 @@ if (Array.isArray(COMMAND_ACTIONS)) {
     { id: 'txt-viewer', title: 'Abrir Visualizador de Arquivos TXT / CSV', category: 'Ferramentas', icon: '📊', hint: 'CNES TXT', action: () => openTxtViewerWithFile(null) }
   );
 }
+
+// ── Inicialização da primeira aba / restauração de sessão (APÓS todos os módulos carregarem sem TDZ) ──
+(function initStartupSession() {
+  try {
+    const s = JSON.parse(localStorage.getItem('vortex-settings') || '{}');
+    if (s.startup === 'lastSession') {
+      const savedUrls = JSON.parse(localStorage.getItem('vortex-last-session-urls') || '[]');
+      if (savedUrls && Array.isArray(savedUrls) && savedUrls.length > 0) {
+        const validUrls = savedUrls.filter(u => typeof u === 'string' && u.trim().length > 0 && !u.startsWith('about:blank'));
+        if (validUrls.length > 0) {
+          validUrls.forEach(url => createTab(url));
+          return;
+        }
+      }
+    } else if (s.startup === 'customUrl' && s.homePage && s.homePage.trim()) {
+      let hp = s.homePage.trim();
+      if (!hp.includes('://') && !hp.startsWith('about:') && !hp.startsWith('data:')) {
+        hp = 'https://' + hp;
+      }
+      createTab(hp);
+      return;
+    } else if (s.homePage && s.homePage.trim() && s.startup !== 'newtab' && s.startup !== 'home' && s.startup !== 'lastSession') {
+      let hp = s.homePage.trim();
+      if (!hp.includes('://') && !hp.startsWith('about:') && !hp.startsWith('data:')) {
+        hp = 'https://' + hp;
+      }
+      createTab(hp);
+      return;
+    }
+  } catch (e) {}
+  createTab();
+})();
 
 
 
