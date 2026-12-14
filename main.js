@@ -19,8 +19,8 @@ app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('enable-zero-copy');
 app.commandLine.appendSwitch('enable-quic');
 app.commandLine.appendSwitch('enable-tcp-fast-open');
-app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess,ParallelDownloading,CanvasOopRasterization');
-app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,BlockInsecurePrivateNetworkRequests');
+app.commandLine.appendSwitch('enable-features', 'CanvasOopRasterization');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,BlockInsecurePrivateNetworkRequests,InsecureDownloadWarnings');
 // Compatibilidade total com portais legados (DATASUS, Governamentais, Intranets, HTTP misto)
 app.commandLine.appendSwitch('allow-running-insecure-content');
 app.commandLine.appendSwitch('ignore-certificate-errors');
@@ -59,6 +59,32 @@ function saveCookieSettings(data) {
     return true;
   } catch (e) {
     console.error('Erro ao salvar cookie-settings.json:', e);
+    return false;
+  }
+}
+
+// ── Configurações de Download do Usuário ──
+const downloadSettingsFile = path.join(vortexDataDir, 'download-settings.json');
+let downloadSettings = {
+  askDownload: true
+};
+
+try {
+  if (fs.existsSync(downloadSettingsFile)) {
+    const rawDl = fs.readFileSync(downloadSettingsFile, 'utf8');
+    downloadSettings = { ...downloadSettings, ...JSON.parse(rawDl) };
+  }
+} catch (e) {
+  console.warn('Aviso ao carregar download-settings.json:', e.message);
+}
+
+function saveDownloadSettings(data) {
+  try {
+    downloadSettings = { ...downloadSettings, ...data };
+    fs.writeFileSync(downloadSettingsFile, JSON.stringify(downloadSettings, null, 2), 'utf8');
+    return true;
+  } catch (e) {
+    console.error('Erro ao salvar download-settings.json:', e);
     return false;
   }
 }
@@ -548,24 +574,365 @@ async function downloadFtpUrl(ftpUrl, originWin = null) {
   }
 }
 
-// Inicia download HTTP/HTTPS via gerenciador de sessão do Electron com proteção contra chamadas duplicadas
+// Inicia download HTTP/HTTPS preservando WebContents, sessão, cookies e Referer (essencial para DATASUS/CNES)
 let lastDownloadUrl = '';
 let lastDownloadTime = 0;
+let downloadSeqCounter = 0;
+const lastPageUrlByHost = new Map();
+const recentDownloadHeaders = new Map();
 
-function downloadHttpUrl(url) {
+function rememberPageUrlForHost(url) {
+  try {
+    if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) return;
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    lastPageUrlByHost.set(host, url);
+    if (lastPageUrlByHost.size > 120) {
+      const firstKey = lastPageUrlByHost.keys().next().value;
+      lastPageUrlByHost.delete(firstKey);
+    }
+  } catch (e) {}
+}
+
+function getBestRefererForUrl(url) {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    if (lastPageUrlByHost.has(host)) return lastPageUrlByHost.get(host);
+    // Fallback para subdomínios governamentais compartilhados (ex: cnes2.datasus.gov.br -> transferencia.datasus.gov.br)
+    if (host.endsWith('.datasus.gov.br') || host === 'datasus.gov.br') {
+      for (const [h, pageUrl] of lastPageUrlByHost.entries()) {
+        if (h.endsWith('.datasus.gov.br') || h === 'datasus.gov.br') return pageUrl;
+      }
+    }
+  } catch (e) {}
+  return '';
+}
+
+function sanitizeDownloadFilename(name) {
+  if (!name || typeof name !== 'string') return '';
+  let cleaned = name.trim();
+  try {
+    if (cleaned.includes('%')) cleaned = decodeURIComponent(cleaned);
+  } catch (e) {}
+  cleaned = path.basename(cleaned.replace(/\\/g, '/'));
+  cleaned = cleaned.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').replace(/^\.+/, '').trim();
+  return cleaned;
+}
+
+function parseFilenameFromContentDisposition(headerVal) {
+  if (!headerVal || typeof headerVal !== 'string') return '';
+  // RFC 5987: filename*=UTF-8''TXTPROC_354000_202610.ZIP
+  const starMatch = headerVal.match(/filename\*\s*=\s*(?:UTF-8''|utf-8''|[^']*'[^']*')([^;\r\n]+)/i);
+  if (starMatch && starMatch[1]) {
+    const name = sanitizeDownloadFilename(starMatch[1].replace(/^["']|["']$/g, ''));
+    if (name) return name;
+  }
+  // Standard / legacy servlet: filename="TXTPROC_354000_202610.ZIP" ou filename=TXTPROC_354000_202610.ZIP
+  const plainMatch = headerVal.match(/filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\r\n]+))/i);
+  if (plainMatch) {
+    const raw = plainMatch[1] || plainMatch[2] || plainMatch[3] || '';
+    const name = sanitizeDownloadFilename(raw);
+    if (name) return name;
+  }
+  return '';
+}
+
+function extractFilenameFromUrl(url) {
+  if (!url || typeof url !== 'string') return '';
+  const knownExtRegex = /([a-zA-Z0-9._-]+\.(?:zip|txt|csv|rar|7z|pdf|exe|msi|dbf|dbc|xls|xlsx|doc|docx|xml|json|gz|tar|cnv|dts|rtf|odt|ods|png|jpg|jpeg|bin|iso|apk))/i;
+  try {
+    const u = new URL(url);
+    // 1. Verificar parâmetros da query string (ex: DownloadServlet?VNome=TXTPROC_354000_202610.ZIP)
+    for (const [, val] of u.searchParams.entries()) {
+      const m = String(val || '').match(knownExtRegex);
+      if (m && m[1]) {
+        const candidate = sanitizeDownloadFilename(m[1]);
+        if (candidate) return candidate;
+      }
+    }
+    // 2. Verificar a query string inteira decodificada (ex: formatos legados sem '=')
+    let decodedSearch = u.search || '';
+    try { decodedSearch = decodeURIComponent(decodedSearch); } catch (e) {}
+    const mSearch = decodedSearch.match(knownExtRegex);
+    if (mSearch && mSearch[1]) {
+      const candidate = sanitizeDownloadFilename(mSearch[1]);
+      if (candidate) return candidate;
+    }
+    // 3. Verificar o pathname caso tenha um nome de arquivo real
+    const base = sanitizeDownloadFilename(path.basename(u.pathname || ''));
+    if (base && knownExtRegex.test(base)) return base;
+  } catch (e) {
+    const mFallback = url.match(knownExtRegex);
+    if (mFallback && mFallback[1]) return sanitizeDownloadFilename(mFallback[1]);
+  }
+  return '';
+}
+
+function inferExtensionFromMime(mimeType) {
+  const m = (mimeType || '').split(';')[0].trim().toLowerCase();
+  const map = {
+    'application/zip': '.zip',
+    'application/x-zip-compressed': '.zip',
+    'application/x-zip': '.zip',
+    'multipart/x-zip': '.zip',
+    'application/pdf': '.pdf',
+    'text/plain': '.txt',
+    'text/csv': '.csv',
+    'application/vnd.ms-excel': '.xls',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+    'application/msword': '.doc',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+    'application/x-rar-compressed': '.rar',
+    'application/vnd.rar': '.rar',
+    'application/x-7z-compressed': '.7z',
+    'application/gzip': '.gz',
+    'application/x-gzip': '.gz',
+    'application/xml': '.xml',
+    'text/xml': '.xml',
+    'application/json': '.json'
+  };
+  return map[m] || '';
+}
+
+function resolveDownloadFilename(item) {
+  const rawName = sanitizeDownloadFilename(item.getFilename ? item.getFilename() : '');
+  const itemUrl = item.getURL ? item.getURL() : '';
+  const chain = item.getURLChain ? item.getURLChain() : [];
+  const allUrls = [itemUrl, ...chain].filter(Boolean);
+
+  // Checa se o nome atual do Chromium é genérico de servlet ou sem extensão (ex: "DownloadServlet")
+  const lowerRaw = rawName.toLowerCase();
+  const rawExt = path.extname(rawName);
+  const genericNames = new Set([
+    'downloadservlet', 'download', 'servlet', 'getfile', 'file',
+    'arquivo', 'downloadarquivo', 'export', 'index', 'unknown', 'download.do', 'download.jsp'
+  ]);
+  const isGenericOrNoExt = !rawName || !rawExt || genericNames.has(lowerRaw) || genericNames.has(lowerRaw.replace(rawExt.toLowerCase(), ''));
+
+  // 1. Tenta extrair de Content-Disposition capturado em onHeadersReceived (para servlets legados)
+  for (const u of allUrls) {
+    const cached = recentDownloadHeaders.get(u);
+    if (cached && cached.contentDisposition) {
+      const cdName = parseFilenameFromContentDisposition(cached.contentDisposition);
+      if (cdName && path.extname(cdName) && !genericNames.has(cdName.toLowerCase())) {
+        return cdName;
+      }
+    }
+  }
+
+  // 2. Se o nome for genérico (ex: DownloadServlet) ou sem extensão, busca o nome real na URL (ex: TXTPROC_354000_202610.ZIP)
+  if (isGenericOrNoExt) {
+    for (const u of allUrls) {
+      const urlFile = extractFilenameFromUrl(u);
+      if (urlFile) return urlFile;
+    }
+  }
+
+  // 3. Se já temos um nome válido com extensão, usar ele
+  if (rawName && rawExt) return rawName;
+
+  // 4. Inferir extensão pelo MIME type quando o servidor não informou
+  const mime = (item.getMimeType ? item.getMimeType() : '') ||
+    (allUrls.map(u => recentDownloadHeaders.get(u)?.contentType).find(Boolean) || '');
+  const inferredExt = inferExtensionFromMime(mime);
+  const baseName = rawName || 'download';
+  return inferredExt ? `${baseName}${inferredExt}` : baseName;
+}
+
+function getUniqueFilePath(dir, fileName) {
+  const ext = path.extname(fileName);
+  const base = ext ? fileName.slice(0, -ext.length) : fileName;
+  let candidate = path.join(dir, fileName);
+  let counter = 1;
+  while (fs.existsSync(candidate) && counter < 500) {
+    candidate = path.join(dir, `${base} (${counter})${ext}`);
+    counter++;
+  }
+  return candidate;
+}
+
+function attachDownloadHandler(targetSession, isIncognito = false) {
+  if (!targetSession || targetSession.__vortexDownloadAttached) return;
+  targetSession.__vortexDownloadAttached = true;
+
+  let pendingDialogCount = 0;
+  let lastPromptedDownloadUrl = '';
+  let lastPromptedDownloadTime = 0;
+
+  targetSession.on('will-download', (event, item, wc) => {
+    const itemUrl = item.getURL ? item.getURL() : '';
+    const itemChain = item.getURLChain ? item.getURLChain() : [];
+    const originUrl = itemChain.length > 0 ? itemChain[0] : itemUrl;
+    const now = Date.now();
+
+    // Evita abrir caixas de salvar duplicadas para a mesma URL disparada em cascata
+    if (originUrl && originUrl === lastPromptedDownloadUrl && (now - lastPromptedDownloadTime) < 1500) {
+      console.log('[Vortex Download] Ignorando download duplicado concorrente:', originUrl);
+      item.cancel();
+      return;
+    }
+    if (pendingDialogCount > 0 && originUrl === lastPromptedDownloadUrl) {
+      console.log('[Vortex Download] Diálogo já aberto para esta URL:', originUrl);
+      item.cancel();
+      return;
+    }
+
+    lastPromptedDownloadUrl = originUrl;
+    lastPromptedDownloadTime = now;
+
+    const resolvedFileName = resolveDownloadFilename(item);
+    const downloadsDir = app.getPath('downloads');
+    const defaultPath = path.join(downloadsDir, resolvedFileName);
+    const targetWin = safeGetWindowFromWebContents(wc);
+    const downloadId = `dl_${Date.now()}_${++downloadSeqCounter}`;
+    const askBeforeSave = downloadSettings.askDownload !== false;
+
+    let startedEmitted = false;
+    let waitingForDialog = false;
+    let lastProgressSent = 0;
+
+    const sendToWin = (channel, payload) => {
+      try {
+        const win = (targetWin && !targetWin.isDestroyed()) ? targetWin : getActiveWindow();
+        if (win && !win.isDestroyed()) {
+          win.webContents.send(channel, payload);
+        }
+      } catch (e) {}
+    };
+
+    const getCurrentFileName = () => {
+      try {
+        const sp = item.getSavePath ? item.getSavePath() : '';
+        if (sp) return path.basename(sp);
+      } catch (e) {}
+      return resolvedFileName;
+    };
+
+    const emitStartedIfNeeded = () => {
+      if (startedEmitted) return;
+      startedEmitted = true;
+      sendToWin('download-started', {
+        id: downloadId,
+        fileName: getCurrentFileName(),
+        totalBytes: item.getTotalBytes ? item.getTotalBytes() : 0,
+        receivedBytes: item.getReceivedBytes ? item.getReceivedBytes() : 0
+      });
+    };
+
+    // Fluxo nativo assíncrono do Chromium: NUNCA usar dialog.showSaveDialogSync() aqui,
+    // pois travar a thread principal durante o download congela a rede e trava o arquivo em 0%.
+    if (askBeforeSave) {
+      waitingForDialog = true;
+      pendingDialogCount++;
+      try {
+        if (typeof item.setSaveDialogOptions === 'function') {
+          item.setSaveDialogOptions({
+            title: isIncognito ? 'Salvar Arquivo Como (Guia Anônima)' : 'Salvar Arquivo Como',
+            defaultPath: defaultPath,
+            properties: ['showOverwriteConfirmation']
+          });
+        }
+      } catch (err) {
+        console.warn('[Vortex Download] Aviso em setSaveDialogOptions:', err.message);
+      }
+    } else {
+      const autoPath = getUniqueFilePath(downloadsDir, resolvedFileName);
+      item.setSavePath(autoPath);
+      emitStartedIfNeeded();
+    }
+
+    item.on('updated', (ev, state) => {
+      const currentSavePath = item.getSavePath ? item.getSavePath() : '';
+
+      if (waitingForDialog && currentSavePath) {
+        waitingForDialog = false;
+        pendingDialogCount = Math.max(0, pendingDialogCount - 1);
+      }
+
+      if (currentSavePath) {
+        emitStartedIfNeeded();
+      }
+
+      if (state === 'progressing' && startedEmitted) {
+        const nowTick = Date.now();
+        if (nowTick - lastProgressSent >= 120) {
+          lastProgressSent = nowTick;
+          sendToWin('download-progress', {
+            id: downloadId,
+            fileName: getCurrentFileName(),
+            receivedBytes: item.getReceivedBytes ? item.getReceivedBytes() : 0,
+            totalBytes: item.getTotalBytes ? item.getTotalBytes() : 0
+          });
+        }
+      }
+    });
+
+    item.once('done', (ev, state) => {
+      if (waitingForDialog) {
+        waitingForDialog = false;
+        pendingDialogCount = Math.max(0, pendingDialogCount - 1);
+      }
+
+      const finalSavePath = item.getSavePath ? item.getSavePath() : '';
+      const received = item.getReceivedBytes ? item.getReceivedBytes() : 0;
+      const total = item.getTotalBytes ? item.getTotalBytes() : received;
+
+      // Se o usuário clicou em Cancelar no diálogo Salvar Como antes do download começar, encerra silenciosamente
+      if (state === 'cancelled' && !startedEmitted && !finalSavePath) {
+        return;
+      }
+
+      // Se o download terminou muito rápido enquanto o diálogo Salvar Como estava aberto
+      if (!startedEmitted) {
+        emitStartedIfNeeded();
+      }
+
+      sendToWin('download-completed', {
+        id: downloadId,
+        fileName: getCurrentFileName(),
+        state, // 'completed', 'cancelled', 'interrupted'
+        savePath: finalSavePath,
+        receivedBytes: received,
+        totalBytes: total || received
+      });
+    });
+  });
+}
+
+function downloadHttpUrl(url, sourceWebContents = null, explicitReferer = '') {
   if (!url || typeof url !== 'string') return;
   const now = Date.now();
-  // Evita disparos duplicados para a mesma URL em menos de 3 segundos
-  if (url === lastDownloadUrl && (now - lastDownloadTime) < 3000) {
+  // Evita disparos duplicados para a mesma URL em menos de 1.5 segundos
+  if (url === lastDownloadUrl && (now - lastDownloadTime) < 1500) {
     return;
   }
   lastDownloadUrl = url;
   lastDownloadTime = now;
 
   try {
-    session.defaultSession.downloadURL(url);
+    // 1. Preferir sempre o WebContents de origem para manter sessão, cookies e Referer exatos
+    if (sourceWebContents && !sourceWebContents.isDestroyed()) {
+      const pageUrl = explicitReferer || (typeof sourceWebContents.getURL === 'function' ? sourceWebContents.getURL() : '');
+      if (pageUrl) rememberPageUrlForHost(pageUrl);
+      if (typeof sourceWebContents.downloadURL === 'function') {
+        sourceWebContents.downloadURL(url);
+        return;
+      }
+    }
+
+    // 2. Fallback pela sessão padrão enviando Referer quando disponível (ex: DATASUS DownloadServlet)
+    const referer = explicitReferer || getBestRefererForUrl(url);
+    if (referer) {
+      session.defaultSession.downloadURL(url, { headers: { Referer: referer } });
+    } else {
+      session.defaultSession.downloadURL(url);
+    }
   } catch (e) {
     console.error('Erro ao baixar URL HTTP:', e);
+    try {
+      session.defaultSession.downloadURL(url);
+    } catch (e2) {}
   }
 }
 
@@ -690,30 +1057,66 @@ function initDefaultSession() {
   defaultSession.setUserAgent(CHROME_USER_AGENT);
 
   defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
-    // DNT (Do Not Track) e GPC (Global Privacy Control)
-    details.requestHeaders['DNT'] = '1';
-    details.requestHeaders['Sec-GPC'] = '1';
-    
+    // Registra a última página visitada por host para garantir Referer em servlets de download (ex: CNES/DATASUS)
+    if (details.resourceType === 'mainFrame') {
+      rememberPageUrlForHost(details.url);
+    }
+
+    const lowerUrl = (details.url || '').toLowerCase();
+    const isGovOrDatasus = lowerUrl.includes('.gov.br') || lowerUrl.includes('datasus');
+
+    if (!isGovOrDatasus) {
+      // DNT (Do Not Track) e GPC (Global Privacy Control)
+      details.requestHeaders['DNT'] = '1';
+      details.requestHeaders['Sec-GPC'] = '1';
+    } else if ((lowerUrl.includes('downloadservlet') || lowerUrl.includes('download')) && !details.requestHeaders['Referer'] && !details.requestHeaders['referer']) {
+      // Garante Referer válido em servlets legados do DATASUS/CNES caso a requisição venha de downloadURL
+      const ref = getBestRefererForUrl(details.url);
+      if (ref) details.requestHeaders['Referer'] = ref;
+    }
+
     // Sempre envia o User-Agent oficial do Google Chrome para eliminar detecções e alertas em WhatsApp Web, DIO, etc.
     details.requestHeaders['User-Agent'] = CHROME_USER_AGENT;
-    
+
     callback({ requestHeaders: details.requestHeaders });
   });
 
-  // Política de Proteção e Bloqueio de Cookies
+  // Política de Proteção e Bloqueio de Cookies + Cache de Content-Disposition para servlets legados
   defaultSession.webRequest.onHeadersReceived((details, callback) => {
     const responseHeaders = { ...details.responseHeaders };
-    
+
+    // Salva Content-Disposition / Content-Type temporariamente para o resolvedor de nomes de download
+    try {
+      const cdKey = Object.keys(responseHeaders).find(k => k.toLowerCase() === 'content-disposition');
+      const ctKey = Object.keys(responseHeaders).find(k => k.toLowerCase() === 'content-type');
+      const cdVal = cdKey && Array.isArray(responseHeaders[cdKey]) ? responseHeaders[cdKey][0] : (cdKey ? responseHeaders[cdKey] : '');
+      const ctVal = ctKey && Array.isArray(responseHeaders[ctKey]) ? responseHeaders[ctKey][0] : (ctKey ? responseHeaders[ctKey] : '');
+      if (cdVal || (details.url && details.url.toLowerCase().includes('downloadservlet'))) {
+        recentDownloadHeaders.set(details.url, {
+          contentDisposition: cdVal || '',
+          contentType: ctVal || '',
+          ts: Date.now()
+        });
+        if (recentDownloadHeaders.size > 80) {
+          const firstKey = recentDownloadHeaders.keys().next().value;
+          recentDownloadHeaders.delete(firstKey);
+        }
+      }
+    } catch (e) {}
+
+    // Portais governamentais/DATASUS compartilham cookies de sessão entre subdomínios (.gov.br)
+    const isGovDomain = (details.url || '').toLowerCase().includes('.gov.br');
+
     // Se a política for bloquear todos os cookies
-    if (cookieSettings.policy === 'block_all') {
+    if (cookieSettings.policy === 'block_all' && !isGovDomain) {
       delete responseHeaders['set-cookie'];
       delete responseHeaders['Set-Cookie'];
       callback({ responseHeaders });
       return;
     }
-    
+
     // Se a política for bloquear cookies de terceiros
-    if (cookieSettings.policy === 'block_third_party' && (responseHeaders['set-cookie'] || responseHeaders['Set-Cookie'])) {
+    if (!isGovDomain && cookieSettings.policy === 'block_third_party' && (responseHeaders['set-cookie'] || responseHeaders['Set-Cookie'])) {
       try {
         const reqHost = new URL(details.url).hostname.toLowerCase();
         let topHost = '';
@@ -722,7 +1125,7 @@ function initDefaultSession() {
         } else if (details.referrer) {
           topHost = new URL(details.referrer).hostname.toLowerCase();
         }
-        
+
         const getBaseDomain = (h) => {
           const parts = h.split('.');
           if (parts.length >= 2) return parts.slice(-2).join('.');
@@ -740,102 +1143,8 @@ function initDefaultSession() {
     callback({ responseHeaders });
   });
 
-  // Gerenciador Nativo de Downloads HTTP/HTTPS do Vortex
-  let isSaveDialogActive = false;
-  let lastPromptedDownloadUrl = '';
-  let lastPromptedDownloadTime = 0;
-
-  defaultSession.on('will-download', (event, item, webContents) => {
-    const itemUrl = item.getURL ? item.getURL() : '';
-    const itemChain = item.getURLChain ? item.getURLChain() : [];
-    const originUrl = itemChain.length > 0 ? itemChain[0] : itemUrl;
-    const now = Date.now();
-
-    // Se um diálogo de salvar já estiver aberto na tela, cancela a solicitação concorrente para evitar caixa dupla
-    if (isSaveDialogActive) {
-      console.log('[Vortex Download] Diálogo já ativo na tela. Cancelando download duplicado:', originUrl);
-      item.cancel();
-      return;
-    }
-
-    // Se a mesma URL disparou outro download em menos de 2,5 segundos, cancela o duplicado
-    if (originUrl && originUrl === lastPromptedDownloadUrl && (now - lastPromptedDownloadTime) < 2500) {
-      console.log('[Vortex Download] Ignorando download concorrente para mesma URL:', originUrl);
-      item.cancel();
-      return;
-    }
-
-    lastPromptedDownloadUrl = originUrl;
-    lastPromptedDownloadTime = now;
-
-    const fileName = item.getFilename();
-    const totalBytes = item.getTotalBytes();
-    const downloadsDir = app.getPath('downloads');
-    const defaultPath = path.join(downloadsDir, fileName);
-    const targetWin = safeGetWindowFromWebContents(webContents);
-
-    // Abre diálogo para o usuário escolher a pasta de destino e nome do arquivo (igual Chrome)
-    let chosenPath = null;
-    isSaveDialogActive = true;
-    try {
-      if (targetWin && !targetWin.isDestroyed()) {
-        chosenPath = dialog.showSaveDialogSync(targetWin, {
-          title: 'Salvar Arquivo Como',
-          defaultPath: defaultPath,
-          properties: ['showOverwriteConfirmation']
-        });
-      } else {
-        chosenPath = dialog.showSaveDialogSync({
-          title: 'Salvar Arquivo Como',
-          defaultPath: defaultPath,
-          properties: ['showOverwriteConfirmation']
-        });
-      }
-    } catch (err) {
-      console.warn('Aviso no showSaveDialogSync:', err.message);
-      chosenPath = defaultPath;
-    } finally {
-      isSaveDialogActive = false;
-    }
-
-    // Se o usuário cancelou a caixa de diálogo
-    if (!chosenPath) {
-      item.cancel();
-      return;
-    }
-
-    item.setSavePath(chosenPath);
-    
-    // Notifica início do download
-    if (targetWin && !targetWin.isDestroyed()) {
-      targetWin.webContents.send('download-started', {
-        fileName: path.basename(chosenPath),
-        totalBytes
-      });
-    }
-
-    item.on('updated', (event, state) => {
-      if (state === 'progressing') {
-        if (targetWin && !targetWin.isDestroyed()) {
-          targetWin.webContents.send('download-progress', {
-            fileName: path.basename(chosenPath),
-            receivedBytes: item.getReceivedBytes(),
-            totalBytes: item.getTotalBytes()
-          });
-        }
-      }
-    });
-
-    item.once('done', (event, state) => {
-      if (targetWin && !targetWin.isDestroyed()) {
-        targetWin.webContents.send('download-completed', {
-          fileName: path.basename(chosenPath),
-          state, // 'completed', 'cancelled', 'interrupted'
-          savePath: item.getSavePath ? item.getSavePath() : chosenPath
-        });
-      }
-    });
-  });
+  // Gerenciador Nativo de Downloads HTTP/HTTPS do Vortex (assíncrono estilo Chrome)
+  attachDownloadHandler(defaultSession, false);
 }
 
 // ── Gerenciador de Estado da Janela (Estilo Google Chrome) ──────────────────
@@ -1085,15 +1394,39 @@ ipcMain.handle('get-downloads-path', () => {
   return app.getPath('downloads');
 });
 
+ipcMain.handle('get-download-settings', () => {
+  return downloadSettings;
+});
+
+ipcMain.handle('set-download-settings', (event, settings) => {
+  if (!isTrustedSender(event)) return { success: false };
+  if (settings && typeof settings === 'object') {
+    saveDownloadSettings({ askDownload: settings.askDownload !== false });
+  }
+  return { success: true, settings: downloadSettings };
+});
+
 // IPC para acionar download FTP
 ipcMain.on('download-ftp', (event, url) => {
   const win = BrowserWindow.fromWebContents(event.sender) || getActiveWindow();
   if (url) downloadFtpUrl(url, win);
 });
 
-// IPC para acionar download HTTP
-ipcMain.on('download-url', (event, url) => {
-  if (url) downloadHttpUrl(url);
+// IPC para acionar download HTTP (aceita string URL ou { url, referer, webContentsId })
+ipcMain.on('download-url', (event, payload) => {
+  let url = '';
+  let referer = '';
+  let sourceWc = null;
+  if (typeof payload === 'string') {
+    url = payload;
+  } else if (payload && typeof payload === 'object') {
+    url = payload.url || '';
+    referer = payload.referer || '';
+    if (payload.webContentsId) {
+      try { sourceWc = webContents.fromId(payload.webContentsId); } catch (e) {}
+    }
+  }
+  if (url) downloadHttpUrl(url, sourceWc, referer);
 });
 
 // IPC para mostrar arquivo baixado na pasta
@@ -1624,78 +1957,8 @@ ipcMain.on('open-private-tab', (event, initialUrl) => {
     callback({ requestHeaders: details.requestHeaders });
   });
 
-  // Gerenciar downloads na sessão anônima
-  privateSession.on('will-download', (ev, item) => {
-    const itemUrl = item.getURL ? item.getURL() : '';
-    const itemChain = item.getURLChain ? item.getURLChain() : [];
-    const originUrl = itemChain.length > 0 ? itemChain[0] : itemUrl;
-    const now = Date.now();
-
-    if (isSaveDialogActive) {
-      item.cancel();
-      return;
-    }
-    if (originUrl && originUrl === lastPromptedDownloadUrl && (now - lastPromptedDownloadTime) < 2500) {
-      item.cancel();
-      return;
-    }
-
-    lastPromptedDownloadUrl = originUrl;
-    lastPromptedDownloadTime = now;
-
-    const fileName = item.getFilename();
-    const totalBytes = item.getTotalBytes();
-    const downloadsDir = app.getPath('downloads');
-    const defaultPath = path.join(downloadsDir, fileName);
-    const targetWin = safeGetWindowFromWebContents(null);
-
-    let chosenPath = null;
-    isSaveDialogActive = true;
-    try {
-      if (targetWin && !targetWin.isDestroyed()) {
-        chosenPath = dialog.showSaveDialogSync(targetWin, {
-          title: 'Salvar Arquivo Como (Guia Anônima)',
-          defaultPath: defaultPath,
-          properties: ['showOverwriteConfirmation']
-        });
-      } else {
-        chosenPath = dialog.showSaveDialogSync({
-          title: 'Salvar Arquivo Como (Guia Anônima)',
-          defaultPath: defaultPath,
-          properties: ['showOverwriteConfirmation']
-        });
-      }
-    } catch (err) {
-      console.warn('Aviso no showSaveDialogSync anônimo:', err.message);
-      chosenPath = defaultPath;
-    } finally {
-      isSaveDialogActive = false;
-    }
-
-    if (!chosenPath) {
-      item.cancel();
-      return;
-    }
-
-    item.setSavePath(chosenPath);
-    if (targetWin && !targetWin.isDestroyed()) {
-      targetWin.webContents.send('download-started', { fileName: path.basename(chosenPath), totalBytes });
-    }
-    item.on('updated', (e2, state) => {
-      if (state === 'progressing' && targetWin && !targetWin.isDestroyed()) {
-        targetWin.webContents.send('download-progress', {
-          fileName: path.basename(chosenPath), receivedBytes: item.getReceivedBytes(), totalBytes: item.getTotalBytes()
-        });
-      }
-    });
-    item.once('done', (e2, state) => {
-      if (targetWin && !targetWin.isDestroyed()) {
-        targetWin.webContents.send('download-completed', {
-          fileName: path.basename(chosenPath), state, savePath: item.getSavePath ? item.getSavePath() : chosenPath
-        });
-      }
-    });
-  });
+  // Gerenciar downloads na sessão anônima (assíncrono e unificado)
+  attachDownloadHandler(privateSession, true);
 
   // Informar o renderer qual partição usar e qual URL carregar
   if (!event.sender.isDestroyed()) {
@@ -2299,7 +2562,10 @@ app.whenReady().then(() => {
     });
 
     // Intercepta window.open ou links com target="_blank"
-    contents.setWindowOpenHandler(({ url }) => {
+    contents.setWindowOpenHandler((details) => {
+      const url = details && details.url ? details.url : '';
+      const hasPostBody = !!(details && details.postBody);
+
       // Permitir URLs internas do DevTools
       if (url.startsWith('devtools://') || url.startsWith('chrome-devtools://')) {
         return { action: 'allow' };
@@ -2314,8 +2580,29 @@ app.whenReady().then(() => {
         downloadFtpUrl(url, targetWin);
         return { action: 'deny' };
       }
+
+      // Se for formulário POST com target="_blank" para um servlet de download, permite a janela temporária invisível
+      // para preservar 100% o corpo POST e disparar o will-download nativo sem converter em GET
+      if (hasPostBody && isDownloadableUrl(url)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            show: false,
+            width: 800,
+            height: 600,
+            webPreferences: {
+              nodeIntegration: false,
+              contextIsolation: true,
+              sandbox: true,
+              session: contents.session
+            }
+          }
+        };
+      }
+
       if (isDownloadableUrl(url)) {
-        downloadHttpUrl(url);
+        const ref = (details && details.referrer && details.referrer.url) || (typeof contents.getURL === 'function' ? contents.getURL() : '');
+        downloadHttpUrl(url, contents, ref);
         return { action: 'deny' };
       }
       if (targetWin && !targetWin.isDestroyed()) {
@@ -2333,6 +2620,16 @@ app.whenReady().then(() => {
         }
       }
       return { action: 'deny' };
+    });
+
+    // Fecha automaticamente janelas ocultas temporárias criadas para downloads POST assim que concluírem
+    contents.on('did-create-window', (childWin, details) => {
+      if (details && details.postBody && details.url && isDownloadableUrl(details.url)) {
+        const autoCloseTimer = setTimeout(() => {
+          try { if (childWin && !childWin.isDestroyed()) childWin.close(); } catch (e) {}
+        }, 12000);
+        childWin.on('closed', () => clearTimeout(autoCloseTimer));
+      }
     });
 
     // Intercepta navegações diretas para evitar que o SO repasse para o navegador padrão (Edge)

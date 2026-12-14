@@ -643,7 +643,7 @@ window.vortexAPI.onOpenInNewTab((data) => {
       return;
     }
     if (isDownloadableUrl(cleanUrl)) {
-      window.vortexAPI.downloadUrl(cleanUrl);
+      triggerSmartDownload(cleanUrl);
       return;
     }
     if (partition) {
@@ -907,7 +907,7 @@ function createIncognitoTabWithPartition(partition, initialUrl) {
     e.preventDefault();
     if (e.url) {
       if (e.url.startsWith('ftp://')) { window.vortexAPI.downloadFtp(e.url); return; }
-      if (isDownloadableUrl(e.url)) { window.vortexAPI.downloadUrl(e.url); return; }
+      if (isDownloadableUrl(e.url)) { triggerSmartDownload(e.url, wv); return; }
       // Novos popups em abas anônimas abrem na mesma partição
       createIncognitoTabWithPartition(partition, e.url);
     }
@@ -946,7 +946,7 @@ function createIncognitoTabWithPartition(partition, initialUrl) {
         if (auxUrl.startsWith('ftp://')) {
           window.vortexAPI.downloadFtp(auxUrl);
         } else if (isDownloadableUrl(auxUrl)) {
-          window.vortexAPI.downloadUrl(auxUrl);
+          triggerSmartDownload(auxUrl, wv);
         } else {
           createIncognitoTabWithPartition(partition, auxUrl);
         }
@@ -1014,6 +1014,29 @@ function updateIncognitoUI() {
 }
 
 // ── Gerenciador de Downloads Persistente (Estilo Google Chrome) ──────────────
+function formatDownloadBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+
+function triggerSmartDownload(url, sourceWebview = null) {
+  if (!url || !window.vortexAPI?.downloadUrl) return;
+  const activeTab = typeof getActiveTab === 'function' ? getActiveTab() : null;
+  const wv = sourceWebview || (activeTab && activeTab.webview && activeTab.webview.tagName === 'WEBVIEW' ? activeTab.webview : null);
+  let webContentsId = null;
+  let referer = (activeTab && activeTab.url && (activeTab.url.startsWith('http://') || activeTab.url.startsWith('https://'))) ? activeTab.url : '';
+  try {
+    if (wv) {
+      if (typeof wv.getWebContentsId === 'function') webContentsId = wv.getWebContentsId();
+      if (typeof wv.getURL === 'function' && wv.getURL()) referer = wv.getURL();
+    }
+  } catch (e) {}
+  window.vortexAPI.downloadUrl({ url, referer, webContentsId });
+}
+
 function getStoredDownloads() {
   try {
     return JSON.parse(localStorage.getItem('vortex-downloads') || '[]');
@@ -1028,6 +1051,29 @@ function saveStoredDownloads(list) {
   } catch(e) {}
 }
 
+// Limpa downloads órfãos que ficaram travados como 'progressing' de sessões anteriores
+(function cleanupStaleProgressingDownloads() {
+  try {
+    const list = getStoredDownloads();
+    let changed = false;
+    list.forEach(d => {
+      if (d && d.state === 'progressing') {
+        d.state = 'interrupted';
+        changed = true;
+      }
+    });
+    if (changed) saveStoredDownloads(list);
+  } catch (e) {}
+
+  // Sincroniza a preferência "Perguntar onde salvar cada arquivo" com o processo principal
+  try {
+    const savedSettings = JSON.parse(localStorage.getItem('vortex-settings') || '{}');
+    if (window.vortexAPI?.setDownloadSettings) {
+      window.vortexAPI.setDownloadSettings({ askDownload: savedSettings.askDownload !== false });
+    }
+  } catch (e) {}
+})();
+
 function notifySettingsDownloadsUpdated(downloadsList) {
   const settingsTab = tabs.find(t => t.isSettings && t.webview);
   if (settingsTab && settingsTab.webview && settingsTab.webview.contentWindow) {
@@ -1040,10 +1086,20 @@ function notifySettingsDownloadsUpdated(downloadsList) {
   }
 }
 
+function getDownloadToastElementId(data) {
+  if (data && data.id) return `download-${String(data.id).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  return `download-${String(data?.fileName || 'file').replace(/[^a-zA-Z0-9]/g, '_')}`;
+}
+
 window.vortexAPI.onDownloadStarted((data) => {
-  const toast = document.createElement('div');
-  toast.className = 'download-toast';
-  toast.id = `download-${data.fileName.replace(/[^a-zA-Z0-9]/g, '_')}`;
+  const toastId = getDownloadToastElementId(data);
+  let toast = document.getElementById(toastId);
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.className = 'download-toast';
+    toast.id = toastId;
+    downloadToastContainer.appendChild(toast);
+  }
   toast.innerHTML = `
     <span style="font-size:20px">⬇️</span>
     <div style="flex:1">
@@ -1051,16 +1107,16 @@ window.vortexAPI.onDownloadStarted((data) => {
       <div class="download-toast-progress">Download iniciado...</div>
     </div>
   `;
-  downloadToastContainer.appendChild(toast);
 
   // Registrar nos downloads ativos e persistidos
   const list = getStoredDownloads();
-  const existingIdx = list.findIndex(d => d.fileName === data.fileName && d.state === 'progressing');
+  const dlId = data.id || ('dl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6));
+  const existingIdx = list.findIndex(d => (data.id && d.id === data.id) || (d.fileName === data.fileName && d.state === 'progressing'));
   const item = {
-    id: 'dl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    id: dlId,
     fileName: data.fileName,
     totalBytes: data.totalBytes || 0,
-    receivedBytes: 0,
+    receivedBytes: data.receivedBytes || 0,
     state: 'progressing',
     startTime: Date.now(),
     savePath: ''
@@ -1072,29 +1128,43 @@ window.vortexAPI.onDownloadStarted((data) => {
 });
 
 window.vortexAPI.onDownloadProgress((data) => {
-  const toastId = `download-${data.fileName.replace(/[^a-zA-Z0-9]/g, '_')}`;
+  const toastId = getDownloadToastElementId(data);
   const toast = document.getElementById(toastId);
-  const pct = data.totalBytes > 0 ? Math.round((data.receivedBytes / data.totalBytes) * 100) : 0;
-  if (toast && data.totalBytes > 0) {
+  const hasTotal = data.totalBytes > 0;
+  const pct = hasTotal ? Math.min(100, Math.round((data.receivedBytes / data.totalBytes) * 100)) : 0;
+  if (toast) {
     const progressEl = toast.querySelector('.download-toast-progress');
-    if (progressEl) progressEl.innerText = `${pct}% concluído`;
+    if (progressEl) {
+      if (hasTotal) {
+        progressEl.innerText = `${pct}% concluído (${formatDownloadBytes(data.receivedBytes)} / ${formatDownloadBytes(data.totalBytes)})`;
+      } else if (data.receivedBytes > 0) {
+        progressEl.innerText = `${formatDownloadBytes(data.receivedBytes)} baixados...`;
+      }
+    }
   }
 
   // Atualizar progresso no storage e na tela de downloads
   const list = getStoredDownloads();
-  const item = list.find(d => d.fileName === data.fileName && d.state === 'progressing');
+  const item = list.find(d => (data.id && d.id === data.id) || (d.fileName === data.fileName && d.state === 'progressing'));
   if (item) {
-    item.receivedBytes = data.receivedBytes;
-    item.totalBytes = data.totalBytes || item.totalBytes;
-    item.percent = pct;
+    if (data.fileName) item.fileName = data.fileName;
+    item.receivedBytes = data.receivedBytes || 0;
+    item.totalBytes = data.totalBytes || item.totalBytes || 0;
+    item.percent = hasTotal ? pct : undefined;
     saveStoredDownloads(list);
     notifySettingsDownloadsUpdated(list);
   }
 });
 
 window.vortexAPI.onDownloadCompleted((data) => {
-  const toastId = `download-${data.fileName.replace(/[^a-zA-Z0-9]/g, '_')}`;
-  const toast = document.getElementById(toastId);
+  const toastId = getDownloadToastElementId(data);
+  let toast = document.getElementById(toastId);
+  if (!toast && data.state === 'completed') {
+    toast = document.createElement('div');
+    toast.className = 'download-toast';
+    toast.id = toastId;
+    downloadToastContainer.appendChild(toast);
+  }
   if (toast) {
     if (data.state === 'completed') {
       toast.style.borderColor = 'var(--accent-emerald)';
@@ -1147,28 +1217,33 @@ window.vortexAPI.onDownloadCompleted((data) => {
       toast.innerHTML = `
         <span style="font-size:20px">⚠️</span>
         <div style="flex:1">
-          <div style="font-weight:600">Download ${data.state === 'interrupted' ? 'falhou' : data.state}</div>
+          <div style="font-weight:600">Download ${data.state === 'interrupted' ? 'falhou' : 'cancelado'}</div>
           <div class="download-toast-progress">${data.fileName}</div>
         </div>
       `;
     }
-    setTimeout(() => { toast.style.opacity = '0'; setTimeout(() => toast.remove(), 300); }, 6000);
+    setTimeout(() => { toast.style.opacity = '0'; setTimeout(() => toast.remove(), 300); }, 8000);
   }
 
   // Atualizar estado concluído/interrompido no histórico de downloads
   const list = getStoredDownloads();
-  const item = list.find(d => d.fileName === data.fileName && d.state === 'progressing');
+  const item = list.find(d => (data.id && d.id === data.id) || (d.fileName === data.fileName && d.state === 'progressing'));
+  const finalTotal = data.totalBytes || data.receivedBytes || 0;
+  const finalReceived = data.receivedBytes || finalTotal;
   if (item) {
+    if (data.fileName) item.fileName = data.fileName;
     item.state = data.state;
     item.savePath = data.savePath || '';
     item.completedTime = Date.now();
-    if (data.state === 'completed') item.receivedBytes = item.totalBytes || item.receivedBytes;
+    item.totalBytes = finalTotal || item.totalBytes || item.receivedBytes || 0;
+    item.receivedBytes = data.state === 'completed' ? (item.totalBytes || finalReceived) : finalReceived;
+    if (data.state === 'completed') item.percent = 100;
   } else {
     list.unshift({
-      id: 'dl_' + Date.now(),
+      id: data.id || ('dl_' + Date.now()),
       fileName: data.fileName,
-      totalBytes: 0,
-      receivedBytes: 0,
+      totalBytes: finalTotal,
+      receivedBytes: finalReceived,
       state: data.state,
       savePath: data.savePath || '',
       completedTime: Date.now()
@@ -1503,7 +1578,7 @@ function createWebview(id, url) {
         return;
       }
       if (isDownloadableUrl(cleanTarget)) {
-        window.vortexAPI.downloadUrl(cleanTarget);
+        triggerSmartDownload(cleanTarget, wv);
         return;
       }
       createTab(cleanTarget);
@@ -1788,7 +1863,7 @@ function createWebview(id, url) {
         if (auxUrl.startsWith('ftp://')) {
           window.vortexAPI.downloadFtp(auxUrl);
         } else if (isDownloadableUrl(auxUrl)) {
-          window.vortexAPI.downloadUrl(auxUrl);
+          triggerSmartDownload(auxUrl, wv);
         } else {
           createTab(auxUrl);
         }
@@ -2035,7 +2110,7 @@ function navigateTo(target) {
   }
 
   if (isDownloadableUrl(url)) {
-    window.vortexAPI.downloadUrl(url);
+    triggerSmartDownload(url);
     return;
   }
 
@@ -3230,7 +3305,12 @@ window.addEventListener('message', (e) => {
   }
   if (data.type === 'settings-updated') {
     // Aplica configurações imediatamente
-    if (data.settings) applySettingsFromData(data.settings);
+    if (data.settings) {
+      applySettingsFromData(data.settings);
+      if (window.vortexAPI?.setDownloadSettings && typeof data.settings.askDownload === 'boolean') {
+        window.vortexAPI.setDownloadSettings({ askDownload: data.settings.askDownload });
+      }
+    }
   }
   if (data.type === 'navigate-section' && data.section) {
     const settingsTab = tabs.find(t => t.isSettings);
@@ -3494,7 +3574,7 @@ document.getElementById('ctx-open-link-new-tab')?.addEventListener('click', () =
     if (urlToOpen.startsWith('ftp://')) {
       window.vortexAPI.downloadFtp(urlToOpen);
     } else if (isDownloadableUrl(urlToOpen)) {
-      window.vortexAPI.downloadUrl(urlToOpen);
+      triggerSmartDownload(urlToOpen);
     } else {
       createTab(urlToOpen);
     }
@@ -3508,7 +3588,7 @@ document.getElementById('ctx-open-link-incognito')?.addEventListener('click', ()
     if (urlToOpen.startsWith('ftp://')) {
       window.vortexAPI.downloadFtp(urlToOpen);
     } else if (isDownloadableUrl(urlToOpen)) {
-      window.vortexAPI.downloadUrl(urlToOpen);
+      triggerSmartDownload(urlToOpen);
     } else {
       openIncognitoTab(urlToOpen);
     }

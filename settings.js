@@ -66,13 +66,18 @@ function saveSettings() {
   };
   localStorage.setItem('vortex-settings', JSON.stringify(s));
 
-  // Sincroniza política de cookies com o processo principal via IPC
+  // Sincroniza política de cookies e preferências de download com o processo principal via IPC
   const api = window.vortexAPI || window.parent?.vortexAPI;
   if (api && api.setCookieSettings) {
     api.setCookieSettings({
       policy: s.cookiePolicy,
       autoAcceptBanners: s.autoAcceptBanners,
       clearOnExit: s.clearCookiesOnExit
+    });
+  }
+  if (api && api.setDownloadSettings) {
+    api.setDownloadSettings({
+      askDownload: s.askDownload !== false
     });
   }
 
@@ -455,8 +460,12 @@ function renderDownloadsList(list) {
     let statusText = 'Concluído';
     let statusClass = 'status-completed';
     if (isProgressing) {
-      const pct = item.percent !== undefined ? item.percent : (item.totalBytes > 0 ? Math.round((item.receivedBytes / item.totalBytes) * 100) : 0);
-      statusText = `Baixando (${pct}%)`;
+      if (item.totalBytes > 0) {
+        const pct = item.percent !== undefined ? item.percent : Math.round((item.receivedBytes / item.totalBytes) * 100);
+        statusText = `Baixando (${pct}%)`;
+      } else {
+        statusText = 'Baixando...';
+      }
       statusClass = 'status-progressing';
     } else if (isFailed) {
       statusText = item.state === 'cancelled' ? 'Cancelado' : 'Falhou';
@@ -464,7 +473,9 @@ function renderDownloadsList(list) {
     }
 
     const sizeInfo = isProgressing
-      ? `${formatFileSize(item.receivedBytes)} de ${formatFileSize(item.totalBytes)}`
+      ? (item.totalBytes > 0
+          ? `${formatFileSize(item.receivedBytes)} de ${formatFileSize(item.totalBytes)}`
+          : (item.receivedBytes > 0 ? `${formatFileSize(item.receivedBytes)} baixados` : 'Aguardando resposta do servidor...'))
       : formatFileSize(item.totalBytes || item.receivedBytes);
 
     const dateStr = item.completedTime ? new Date(item.completedTime).toLocaleString('pt-BR') : (item.startTime ? new Date(item.startTime).toLocaleTimeString('pt-BR') : '');
